@@ -8,6 +8,9 @@
 'use strict';
 (() => {
 
+const ART = window.AdventArt || null; // set when running as a claude.ai Artifact (see artifact/backend.js)
+const newTab = (path) => (ART ? { href: path, 'data-link': true } : { href: path, target: '_blank' });
+
 // =============================================================
 // tiny DOM helper
 // =============================================================
@@ -73,6 +76,7 @@ function confirmBox(title, text, okLabel = 'Confirm', danger = false) {
 // API
 // =============================================================
 async function api(path, { method = 'GET', body, key, pin } = {}) {
+  if (ART) return ART.request(method, path, body, { key, pin });
   const headers = {};
   if (key) headers['X-Edit-Key'] = key;
   if (pin) headers['X-Pin'] = pin;
@@ -84,6 +88,7 @@ async function api(path, { method = 'GET', body, key, pin } = {}) {
   return data;
 }
 function uploadBlob(calId, key, blob, onProgress) {
+  if (ART) return ART.upload(blob, onProgress);
   return new Promise((resolve, reject) => {
     const type = (blob.type || '').split(';')[0];
     if (!type) return reject(new Error('Unknown file type'));
@@ -377,7 +382,7 @@ function embedInfo(url) {
 
 function audioPlayer(src, who, ctx) {
   const audio = new Audio();
-  audio.preload = 'metadata'; audio.src = src;
+  audio.preload = 'metadata'; if (ART) ART.setSrc(audio, src); else audio.src = src;
   if (ctx && ctx.media) ctx.media.push(audio);
   let seed = 0; for (const ch of src) seed = (seed * 31 + ch.charCodeAt(0)) | 0;
   const r = mulberry(seed);
@@ -430,9 +435,9 @@ function renderBlock(b, ctx) {
     case 'embed': {
       if (!b.url) return null;
       const info = embedInfo(b.url);
-      const inner = info && !ctx.print
+      const inner = info && !ctx.print && !ART
         ? h('iframe', { class: 'embed-frame', src: info.src, loading: 'lazy', allow: 'autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture', allowfullscreen: true, style: info.ratio ? { 'aspect-ratio': '16/9', height: 'auto' } : { height: info.height + 'px' }, title: info.kind })
-        : h('a', { class: 'link-card', href: b.url, target: '_blank', rel: 'noopener noreferrer' }, h('span', { style: { 'font-size': '24px' } }, '🔗'), h('span', null, b.url));
+        : h('a', { class: 'link-card', href: b.url, target: '_blank', rel: 'noopener noreferrer' }, h('span', { style: { 'font-size': '24px' } }, info ? '🎵' : '🔗'), h('span', null, info ? `Listen on ${info.kind} ↗` : b.url));
       return h('div', { class: 'blk' }, inner, b.caption ? h('div', { class: 'caption' }, b.caption) : null);
     }
     case 'gift': {
@@ -604,20 +609,36 @@ function openRecorder() {
 const app = $('#app');
 let cleanups = [];
 const onCleanup = (fn) => cleanups.push(fn);
+let artPath = '/';
+let routeQs = new URLSearchParams();
+let skipHash = false;
+const hashToPath = () => { const m = location.hash.match(/^#c-([a-f0-9]+)$/); return m ? `/c/${m[1]}` : '/'; };
 function route() {
   cleanups.forEach((fn) => { try { fn(); } catch {} }); cleanups = [];
   document.querySelectorAll('.sheet-overlay, .overlay, .lightbox, canvas.confetti').forEach((n) => n.remove());
   clear(app); window.scrollTo(0, 0);
-  document.documentElement.removeAttribute('data-theme');
-  const p = location.pathname;
+  if (!ART) document.documentElement.removeAttribute('data-theme');
+  const full = ART ? artPath : location.pathname + location.search;
+  const qi = full.indexOf('?');
+  const p = qi < 0 ? full : full.slice(0, qi);
+  routeQs = new URLSearchParams(qi < 0 ? '' : full.slice(qi + 1));
   let m;
   if (p === '/new') return pageNew();
   if ((m = p.match(/^\/edit\/([a-f0-9]+)/))) return pageEditor(m[1]);
   if ((m = p.match(/^\/c\/([a-f0-9]+)/))) return pageRecipient(m[1]);
   return pageHome();
 }
-function go(path) { history.pushState({}, '', path); route(); }
-window.addEventListener('popstate', route);
+function go(path) {
+  if (ART) {
+    artPath = path;
+    const m = path.match(/^\/c\/([a-f0-9]+)/);
+    const want = m ? `#c-${m[1]}` : '';
+    if (location.hash !== want && !(want === '' && (location.hash === '' || location.hash === '#'))) { skipHash = true; location.hash = want; }
+    route();
+  } else { history.pushState({}, '', path); route(); }
+}
+if (ART) { artPath = hashToPath(); window.addEventListener('hashchange', () => { if (skipHash) { skipHash = false; return; } artPath = hashToPath(); route(); }); }
+else window.addEventListener('popstate', route);
 document.addEventListener('click', (e) => {
   const a = e.target.closest && e.target.closest('a[data-link]');
   if (a && !e.metaKey && !e.ctrlKey && !e.shiftKey && a.target !== '_blank') { e.preventDefault(); go(a.getAttribute('href')); }
@@ -632,13 +653,22 @@ function topbar(...right) {
 // =============================================================
 // HOME — my calendars
 // =============================================================
-function pageHome() {
+async function pageHome() {
   document.title = 'My calendars · Advent Studio';
-  const list = Store.list();
   const page = h('main', { class: 'page' });
-  append(app, [topbar(h('a', { class: 'btn primary', href: '/new', 'data-link': true }, '+ New calendar')), page]);
+  let list = Store.list(), editor = true;
+  if (ART) {
+    append(app, [topbar(), page]);
+    page.appendChild(h('p', { class: 'muted' }, 'Loading calendars…'));
+    editor = await ART.canEdit();
+    try { list = await ART.list(); } catch (e) { clear(page).appendChild(h('div', { class: 'card empty-state' }, h('div', { class: 'big-emoji' }, '🔌'), h('p', null, e.message))); return; }
+    if (!editor && list.length === 1) return go(`/c/${list[0].shareId}`);
+    clear(app);
+  }
+  append(app, [topbar(editor ? h('a', { class: 'btn primary', href: '/new', 'data-link': true }, '+ New calendar') : null), clear(page)]);
   page.appendChild(h('div', { class: 'home-hero' },
-    h('div', null, h('h1', null, 'Your calendars'), h('div', { class: 'muted' }, 'Calendars you build on this device are listed here. Open the edit link to work on one from another device.'))));
+    h('div', null, h('h1', null, editor ? 'Your calendars' : 'Calendars for you'), h('div', { class: 'muted' }, ART ? (editor ? 'Everything you build here is saved with this page. Send each calendar\'s own link to the person it\'s for.' : 'Pick a calendar to open.') : 'Calendars you build on this device are listed here. Open the edit link to work on one from another device.'))));
+  if (!list.length && !editor) { page.appendChild(h('div', { class: 'card empty-state' }, h('div', { class: 'big-emoji' }, '🎄'), h('p', null, 'No calendars here yet.'))); return; }
   if (!list.length) {
     page.appendChild(h('div', { class: 'card empty-state' },
       h('div', { class: 'big-emoji' }, '🎄'),
@@ -651,16 +681,16 @@ function pageHome() {
   for (const c of list) {
     const th = c.thumb || {};
     grid.appendChild(h('div', { class: 'card cal-card' },
-      h('a', { class: 'thumb', href: `/edit/${c.id}`, 'data-link': true, style: { background: `radial-gradient(ellipse at top, ${th.bg || '#8a1426'}, ${th.bg2 || '#3d0710'})` } },
+      h('a', { class: 'thumb', href: editor ? `/edit/${c.id}` : `/c/${c.shareId}`, 'data-link': true, style: { background: `radial-gradient(ellipse at top, ${th.bg || '#8a1426'}, ${th.bg2 || '#3d0710'})` } },
         h('div', { class: 'mini-doors' }, Array.from({ length: 12 }, (_, i) => h('i', { style: { background: i === 11 ? th.accent || '#e8b44a' : th.door || '#f6ead7', opacity: 0.92 } })))),
       h('div', { class: 'body' },
         h('h3', null, c.title || `For ${c.recipientName || 'someone special'}`),
         h('div', { class: 'muted small' }, c.startDate ? `${fmtDate(c.startDate, { month: 'short', day: 'numeric' })} – ${fmtDate(addDays(c.startDate, (c.days || 24) - 1), { month: 'short', day: 'numeric' })} · ${plural(c.days || 24, 'door')}` : ''),
         h('div', { class: 'row tight', style: { 'margin-top': '12px' } },
-          h('a', { class: 'btn small primary', href: `/edit/${c.id}`, 'data-link': true }, 'Edit'),
-          h('a', { class: 'btn small', href: `/c/${c.shareId}?preview=${c.editKey}`, target: '_blank' }, 'Preview'),
+          editor ? h('a', { class: 'btn small primary', href: `/edit/${c.id}`, 'data-link': true }, 'Edit') : h('a', { class: 'btn small primary', href: `/c/${c.shareId}`, 'data-link': true }, 'Open'),
+          editor ? h('a', { class: 'btn small', ...newTab(`/c/${c.shareId}?preview=${c.editKey}`) }, 'Preview') : null,
           h('div', { class: 'grow' }),
-          h('button', { class: 'btn small ghost', title: 'Remove from this list (does not delete it)', onclick: async () => {
+          ART ? null : h('button', { class: 'btn small ghost', title: 'Remove from this list (does not delete it)', onclick: async () => {
             if (await confirmBox('Remove from list?', 'This only forgets the calendar on this device. Keep its edit link if you want to come back to it.', 'Remove')) { Store.remove(c.id); route(); }
           } }, '✕')))));
   }
@@ -801,22 +831,22 @@ function stagePreview(settings, doors, { mediaUrl, mini, compact, today, onDoor,
 // EDITOR
 // =============================================================
 async function pageEditor(id) {
-  const qs = new URLSearchParams(location.search);
+  const qs = routeQs;
   let entry = Store.get(id);
-  let key = qs.get('k') || (entry && entry.editKey);
+  let key = ART ? 'art' : qs.get('k') || (entry && entry.editKey);
   const page = h('main', { class: 'page' });
   const saveState = h('div', { class: 'save-state' }, h('span', { class: 'dot' }), h('span', { class: 'lbl' }, 'Loading…'));
-  const previewBtn = h('a', { class: 'btn small', target: '_blank' }, '👀 Preview');
+  const previewBtn = h('a', { class: 'btn small', ...newTab('#') }, '👀 Preview');
   append(app, [topbar(saveState, previewBtn), page]);
   if (!key) { page.appendChild(h('div', { class: 'card empty-state' }, h('div', { class: 'big-emoji' }, '🔑'), h('h2', null, 'Edit link needed'), h('p', { class: 'muted' }, 'Open this calendar with its full edit link (it contains ?k=…).'))); return; }
   let cal;
   try { cal = await api(`/api/calendars/${id}`, { key }); }
   catch (e) { page.appendChild(h('div', { class: 'card empty-state' }, h('div', { class: 'big-emoji' }, '🤷'), h('h2', null, e.status === 403 ? 'That edit key is not valid' : 'Calendar not found'), h('a', { class: 'btn', href: '/', 'data-link': true }, 'Back home'))); return; }
-  if (qs.get('k')) history.replaceState({}, '', `/edit/${id}`);
+  if (!ART && qs.get('k')) history.replaceState({}, '', `/edit/${id}`);
   const S = cal.settings;
   const today = cal.today;
-  const mediaUrl = (f) => `/api/calendars/${id}/media/${f}?k=${encodeURIComponent(key)}`;
-  previewBtn.href = `/c/${cal.shareId}?preview=${key}`;
+  const mediaUrl = (f) => (ART ? ART.mediaUrl(f) : `/api/calendars/${id}/media/${f}?k=${encodeURIComponent(key)}`);
+  previewBtn.setAttribute('href', `/c/${cal.shareId}?preview=${key}`);
   const syncStore = () => Store.upsert({ id, editKey: key, shareId: cal.shareId, recipientName: S.recipientName, title: S.title, startDate: S.startDate, days: S.days, thumb: { bg: S.theme.bg, bg2: S.theme.bg2, door: S.theme.door, accent: S.theme.accent } });
   syncStore();
 
@@ -975,7 +1005,7 @@ async function pageEditor(id) {
           if (type === 'audio' || type === 'video') Object.assign(b, { file: null, caption: '' });
           d.blocks.push(b); save(); renderBlocks(); renderPicker(); renderHeader();
           const last = blocksHost.lastElementChild; if (last) { last.scrollIntoView({ behavior: 'smooth', block: 'center' }); const f = last.querySelector('textarea, input[type=text], input[type=url]'); if (f && type !== 'audio') setTimeout(() => f.focus(), 300); }
-          if (type === 'audio') { const r = await openRecorder(); if (r) { const [f] = await uploadFiles([r.blob], blocksHost.lastElementChild); if (f) { b.file = f; b.recorded = true; b.duration = r.duration; save(); renderBlocks(); } } }
+          if (type === 'audio' && !ART) { const r = await openRecorder(); if (r) { const [f] = await uploadFiles([r.blob], blocksHost.lastElementChild); if (f) { b.file = f; b.recorded = true; b.duration = r.duration; save(); renderBlocks(); } } }
         } }, h('span', { class: 'ic' }, info.icon), info.name))),
         h('div', { class: 'row small muted', style: { 'margin-top': '14px', gap: '6px' } }, '💡 Idea:', ideaEl, h('button', { class: 'btn small ghost', 'aria-label': 'Another idea', onclick: () => { ideaEl.textContent = IDEAS[Math.floor(Math.random() * IDEAS.length)]; } }, '🔀'))));
     }
@@ -1040,14 +1070,15 @@ async function pageEditor(id) {
             h('div', { style: { height: '12px' } }),
             field('Label', txt('caption', b.recorded ? `🎙️ A voice note from ${S.senderName || 'me'}` : 'e.g. Our song', 1000)),
             h('div', { class: 'row tight' },
-              h('button', { class: 'btn small', onclick: async () => { const r = await openRecorder(); if (r) { const [f] = await uploadFiles([r.blob], bodyEl); if (f) { b.file = f; b.recorded = true; b.duration = r.duration; save(); rerender(); } } } }, '🎙️ Re-record'),
+              ART ? null : h('button', { class: 'btn small', onclick: async () => { const r = await openRecorder(); if (r) { const [f] = await uploadFiles([r.blob], bodyEl); if (f) { b.file = f; b.recorded = true; b.duration = r.duration; save(); rerender(); } } } }, '🎙️ Re-record'),
               h('button', { class: 'btn small ghost', onclick: () => { b.file = null; save(); rerender(); } }, 'Remove audio'))]);
         } else {
           append(bodyEl, [
-            h('div', { class: 'row', style: { 'margin-bottom': '10px' } },
+            ART ? h('p', { class: 'hint', style: { 'margin-top': 0 } }, 'Record it with your phone\'s voice recorder app (Voice Memos, Recorder…), then upload it here.') : null,
+            ART ? null : h('div', { class: 'row', style: { 'margin-bottom': '10px' } },
               h('button', { class: 'btn primary', onclick: async () => { const r = await openRecorder(); if (r) { const [f] = await uploadFiles([r.blob], bodyEl); if (f) { b.file = f; b.recorded = true; b.duration = r.duration; save(); rerender(); } } } }, '🎙️ Record a voice note'),
               h('span', { class: 'muted small' }, 'or')),
-            dropZone('⬆️ Upload an audio file (mp3, m4a, wav…)', 'audio/*', false, (files) => { if (files[0]) { b.file = files[0]; b.recorded = false; save(); rerender(); } })]);
+            dropZone(ART ? '🎙️ Upload a voice memo or audio file (m4a, mp3, wav…)' : '⬆️ Upload an audio file (mp3, m4a, wav…)', 'audio/*', false, (files) => { if (files[0]) { b.file = files[0]; b.recorded = false; save(); rerender(); } })]);
         }
         break;
       }
@@ -1063,7 +1094,7 @@ async function pageEditor(id) {
         const prev = h('div', { style: { 'margin-top': '10px' } });
         const upd = () => {
           const info = b.url && embedInfo(b.url);
-          hint.textContent = !b.url ? 'Paste a Spotify, Apple Music, YouTube, SoundCloud or Vimeo link — or any web link.' : info ? `✓ ${info.kind} detected — it will play right inside the door.` : 'This will show as a link card.';
+          hint.textContent = !b.url ? 'Paste a Spotify, Apple Music, YouTube, SoundCloud or Vimeo link — or any web link.' : info ? (ART ? `✓ ${info.kind} link — shows as a button that opens it.` : `✓ ${info.kind} detected — it will play right inside the door.`) : 'This will show as a link card.';
           clear(prev); if (info) prev.appendChild(renderBlock({ type: 'embed', url: b.url }, { mediaUrl }));
         };
         const inp = h('input', { type: 'url', value: b.url || '', placeholder: 'https://open.spotify.com/track/…', oninput: (e) => { b.url = e.target.value.trim(); save(); clearTimeout(inp._t); inp._t = setTimeout(upd, 500); } });
@@ -1174,7 +1205,7 @@ async function pageEditor(id) {
         h('div', { class: 'field-label' }, 'Paper pattern'),
         optGroup(WRAP_PATTERNS, () => w.pattern, (v) => { w.pattern = v; }),
         h('label', { class: 'field', style: { 'margin-top': '12px' } }, h('span', null, 'Gift tag message'), h('textarea', { rows: 2, maxlength: 300, placeholder: `To ${S.recipientName || 'you'}, with love — ${S.senderName || 'me'}`, value: w.tag, oninput: (e) => { w.tag = e.target.value; save(); } })),
-        h('a', { class: 'btn small', href: `/c/${cal.shareId}?preview=${key}&unwrap=1`, target: '_blank' }, '🎁 Try the unwrapping')),
+        h('a', { class: 'btn small', ...newTab(`/c/${cal.shareId}?preview=${key}&unwrap=1`) }, '🎁 Try the unwrapping')),
       h('div', { class: 'section-title' }, 'Music'), musicHost);
     const wrap = h('div', { class: 'design-wrap' }, controls, h('div', { class: 'design-side' }, h('div', { class: 'muted small', style: { 'margin-bottom': '8px', 'font-weight': 600 } }, `Live preview — as it looks on ${fmtDate(today)}`), preview));
     setTimeout(renderPreview, 0);
@@ -1227,7 +1258,7 @@ async function pageEditor(id) {
 
   // ---------------- SHARE TAB ----------------
   function shareTab() {
-    const link = `${location.origin}/c/${cal.shareId}`;
+    const link = ART ? ART.shareLink(cal.shareId) : `${location.origin}/c/${cal.shareId}`;
     const editLink = `${location.origin}/edit/${id}?k=${key}`;
     const qrHost = h('div', { class: 'qr' }, h('span', { class: 'muted small' }, 'Loading…'));
     const message = `I made you something 🎁 Open a new door every day: ${link}${S.pin ? `\nYour PIN: ${S.pin}` : ''}`;
@@ -1248,19 +1279,20 @@ async function pageEditor(id) {
         h('div', { class: 'share-box' }, h('input', { type: 'text', readonly: true, value: link, onclick: (e) => e.target.select() }),
           h('button', { class: 'btn primary', onclick: () => copyText(link, 'Link copied') }, 'Copy')),
         h('div', { class: 'row tight', style: { 'margin-top': '12px' } },
-          navigator.share ? h('button', { class: 'btn small', onclick: () => navigator.share({ title: S.title || 'A calendar for you', text: message }).catch(() => {}) }, '📤 Share…') : null,
+          !ART && navigator.share ? h('button', { class: 'btn small', onclick: () => navigator.share({ title: S.title || 'A calendar for you', text: message }).catch(() => {}) }, '📤 Share…') : null,
           h('a', { class: 'btn small', href: `https://wa.me/?text=${encodeURIComponent(message)}`, target: '_blank', rel: 'noopener' }, '💬 WhatsApp'),
-          h('a', { class: 'btn small', href: `sms:?&body=${encodeURIComponent(message)}` }, '📱 Text'),
-          h('a', { class: 'btn small', href: `mailto:?subject=${encodeURIComponent(S.title || 'A little something for you')}&body=${encodeURIComponent(message)}` }, '✉️ Email'),
-          h('a', { class: 'btn small', href: link + `?preview=${key}`, target: '_blank' }, '👀 Preview as them')),
+          ART ? h('button', { class: 'btn small', onclick: () => copyText(message, 'Message copied — paste it anywhere') }, '📋 Copy message') : h('a', { class: 'btn small', href: `sms:?&body=${encodeURIComponent(message)}` }, '📱 Text'),
+          ART ? null : h('a', { class: 'btn small', href: `mailto:?subject=${encodeURIComponent(S.title || 'A little something for you')}&body=${encodeURIComponent(message)}` }, '✉️ Email'),
+          h('a', { class: 'btn small', ...newTab(`/c/${cal.shareId}?preview=${key}`) }, '👀 Preview as them')),
+        ART ? h('p', { class: 'hint', style: { 'margin-top': '12px' } }, 'They open it on claude.ai. Use the Share button at the top of this page to give them access: Contributor lets them save which doors they opened, their reactions and redeemed gifts. Viewer only lets them look.') : null,
         S.pin ? h('div', { class: 'pill warn', style: { 'margin-top': '12px' } }, `🔐 PIN protected — they'll need ${S.pin}`) : null),
       h('div', { class: 'card pad', style: { 'margin-bottom': '18px' } },
         h('div', { class: 'section-title' }, 'QR code & printable card'),
         h('div', { class: 'qr-wrap' }, qrHost,
           h('div', { class: 'grow' }, h('p', { class: 'muted small', style: { 'margin-top': 0 } }, 'Give it in person: print a card with the QR code, or tuck it into a real present.'),
             h('div', { class: 'row tight' },
-              h('button', { class: 'btn small', onclick: () => { const img = qrHost.querySelector('img'); if (img) { const a = h('a', { href: img.src, download: 'calendar-qr.gif' }); a.click(); } } }, '⬇️ Download QR'),
-              h('button', { class: 'btn small primary', onclick: () => printCard(link, qrHost.querySelector('img')) }, '🖨️ Print a gift card'))))),
+              h('button', { class: 'btn small', onclick: () => { const img = qrHost.querySelector('img'); if (!img) return; if (ART) { const bin = atob(img.src.split(',')[1]); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); ART.download(new Blob([u], { type: 'image/gif' }), 'calendar-qr.gif').catch((e) => toast(e.message || 'Download cancelled')); } else { const a = h('a', { href: img.src, download: 'calendar-qr.gif' }); a.click(); } } }, '⬇️ Download QR'),
+              h('button', { class: 'btn small primary', onclick: () => printCard(link, qrHost.querySelector('img')) }, ART ? '🎴 Show gift card' : '🖨️ Print a gift card'))))),
       h('div', { class: 'card pad', style: { 'margin-bottom': '18px' } },
         h('div', { class: 'section-title' }, 'Activity'),
         h('div', { class: 'row', style: { 'margin-bottom': '8px' } },
@@ -1273,7 +1305,7 @@ async function pageEditor(id) {
           h('ul', { class: 'activity-list' }, openedList.map(([day, ts]) => h('li', null, h('span', { class: 'n' }, day), h('div', { class: 'grow small' }, `Opened ${fmtTs(ts)}`))))) : h('p', { class: 'muted small' }, 'Nothing opened yet. You\'ll see each door they open here.'),
         gifts.length ? h('div', { style: { 'margin-top': '12px' } }, h('div', { class: 'field-label' }, 'Gifts'),
           h('ul', { class: 'activity-list' }, gifts.map(({ d, b }) => h('li', null, h('span', { class: 'n' }, d.day), h('div', { class: 'grow small' }, b.title || 'Gift', ' — ', act.redeemed[b.id] ? h('b', { style: { color: 'var(--ui-good)' } }, `redeemed ${fmtTs(act.redeemed[b.id])}`) : h('span', { class: 'muted' }, 'not redeemed')))))) : null),
-      h('div', { class: 'card pad', style: { 'margin-bottom': '18px' } },
+      ART ? null : h('div', { class: 'card pad', style: { 'margin-bottom': '18px' } },
         h('div', { class: 'section-title' }, 'Keep editing elsewhere'),
         h('p', { class: 'muted small', style: { 'margin-top': 0 } }, 'Your edit link is your key to this calendar. Keep it private — anyone with it can change the doors.'),
         h('div', { class: 'share-box' }, h('input', { type: 'password', readonly: true, value: editLink, onfocus: (e) => { e.target.type = 'text'; e.target.select(); }, onblur: (e) => { e.target.type = 'password'; } }),
@@ -1288,7 +1320,7 @@ async function pageEditor(id) {
 
   function printCard(link, qrImg) {
     const host = h('div', { class: 'keepsake keepsake-host' },
-      h('div', { class: 'k-tools' }, h('button', { class: 'btn', onclick: () => host.remove() }, 'Close'), h('button', { class: 'btn primary', onclick: () => window.print() }, '🖨️ Print')),
+      h('div', { class: 'k-tools' }, ART ? h('span', { class: 'muted small grow' }, 'Take a screenshot to print or send it.') : null, h('button', { class: 'btn', onclick: () => host.remove() }, 'Close'), ART ? null : h('button', { class: 'btn primary', onclick: () => window.print() }, '🖨️ Print')),
       h('div', { class: 'keepsake-in', style: { 'text-align': 'center' } },
         h('div', { style: { border: `3px solid ${S.theme.bg}`, 'border-radius': '24px', padding: '40px 30px', 'max-width': '460px', margin: '20px auto', background: '#fff' } },
           h('div', { style: { 'font-size': '13px', 'letter-spacing': '.16em', 'text-transform': 'uppercase', color: '#8a7b71', 'font-weight': 700 } }, `For ${S.recipientName || 'you'}`),
@@ -1307,6 +1339,7 @@ async function pageEditor(id) {
 let qrPromise = null;
 function loadQr() {
   if (window.qrcode) return Promise.resolve(window.qrcode);
+  if (ART) return Promise.reject(new Error('QR library missing'));
   if (!qrPromise) qrPromise = new Promise((res, rej) => {
     const s = h('script', { src: '/vendor/qrcode.js', onload: () => (window.qrcode ? res(window.qrcode) : rej()), onerror: () => { qrPromise = null; rej(); } });
     document.head.appendChild(s);
@@ -1318,16 +1351,17 @@ function loadQr() {
 // RECIPIENT
 // =============================================================
 async function pageRecipient(shareId) {
-  const qs = new URLSearchParams(location.search);
+  const qs = routeQs;
   const previewKey = qs.get('preview');
   let asOf = qs.get('asOf') || '';
   let pin = (() => { try { return sessionStorage.getItem(`advent.pin.${shareId}`) || ''; } catch { return ''; } })();
   let view = null, music = null, musicOn = false;
-  const localOpened = LS.get(`advent.opened.${shareId}`, {});
-  document.documentElement.setAttribute('data-theme', 'light');
+  const openedKey = `advent.opened.${shareId}${new URLSearchParams(routeQs).has('preview') ? '.preview' : ''}`;
+  const localOpened = LS.get(openedKey, {});
+  if (!ART) document.documentElement.setAttribute('data-theme', 'light');
 
   const mediaQs = () => { const p = new URLSearchParams(); if (pin) p.set('pin', pin); if (previewKey) p.set('preview', previewKey); if (asOf) p.set('asOf', asOf); const s = p.toString(); return s ? '?' + s : ''; };
-  const mediaUrl = (f) => `/api/share/${shareId}/media/${f}${mediaQs()}`;
+  const mediaUrl = (f) => (ART ? ART.mediaUrl(f) : `/api/share/${shareId}/media/${f}${mediaQs()}`);
   const post = (what, body) => api(`/api/share/${shareId}/${what}${previewKey ? `?preview=${previewKey}` : ''}`, { method: 'POST', body, pin });
 
   async function load() {
@@ -1388,7 +1422,7 @@ async function pageRecipient(shareId) {
       view.finished ? h('div', { class: 'finale-banner' },
         h('h3', null, '🎉 Every door is open!'),
         S.finaleMessage ? h('p', null, S.finaleMessage) : null,
-        h('button', { class: 'btn', onclick: openKeepsake }, '📖 Your keepsake — save as PDF')) : null);
+        h('button', { class: 'btn', onclick: openKeepsake }, ART ? '📖 Your keepsake' : '📖 Your keepsake — save as PDF')) : null);
     stage.appendChild(inner);
 
     const tools = h('div', { class: 'stage-tools' },
@@ -1427,11 +1461,12 @@ async function pageRecipient(shareId) {
     const dateInp = h('input', { type: 'date', value: asOf && asOf !== 'all' ? asOf : view.today, onchange: (e) => { asOf = e.target.value; reload(); } });
     const reload = () => load().then((ok) => ok && render());
     return h('div', { class: 'preview-bar' },
+      ART && view.calId ? h('button', { class: 'btn small', onclick: () => go(`/edit/${view.calId}`) }, '← Editor') : null,
       h('b', null, '👀 Preview'), h('span', null, 'Only you see this bar. Simulate a date:'), dateInp,
       h('button', { class: `btn small ${asOf === 'all' ? 'on' : ''}`, onclick: () => { asOf = 'all'; reload(); } }, 'Open everything'),
       h('button', { class: `btn small ${!asOf ? 'on' : ''}`, onclick: () => { asOf = ''; reload(); } }, 'Real today'),
       view.settings.wrap.enabled ? h('button', { class: 'btn small', onclick: showWrap }, '🎁 Unwrap again') : null,
-      h('button', { class: 'btn small', onclick: () => { Object.keys(localOpened).forEach((k) => delete localOpened[k]); LS.set(`advent.opened.${shareId}`, localOpened); view.activity.opened = {}; render(); } }, '↺ Close doors'));
+      h('button', { class: 'btn small', onclick: () => { Object.keys(localOpened).forEach((k) => delete localOpened[k]); LS.set(openedKey, localOpened); view.activity.opened = {}; render(); } }, '↺ Close doors'));
   }
 
   function onDoor(d, el) {
@@ -1445,7 +1480,7 @@ async function pageRecipient(shareId) {
     const first = !isOpened(d.day);
     const show = () => {
       if (first) {
-        localOpened[d.day] = new Date().toISOString(); LS.set(`advent.opened.${shareId}`, localOpened);
+        localOpened[d.day] = new Date().toISOString(); LS.set(openedKey, localOpened);
         post('open', { day: d.day }).catch(() => {});
       }
       const unlocked = view.doors.filter((x) => x.unlocked);
@@ -1473,7 +1508,7 @@ async function pageRecipient(shareId) {
   function toggleMusic(forceOn) {
     const S = view.settings;
     if (!S.music) return;
-    if (!music) { music = new Audio(mediaUrl(S.music.file)); music.loop = true; music.volume = 0.6; onCleanup(() => { music.pause(); music = null; }); }
+    if (!music) { music = new Audio(); if (ART) ART.setSrc(music, mediaUrl(S.music.file)); else music.src = mediaUrl(S.music.file); music.loop = true; music.volume = 0.6; onCleanup(() => { music.pause(); music = null; }); }
     const want = forceOn === true ? true : !musicOn;
     if (want) music.play().then(() => { musicOn = true; upd(); }).catch(() => {}); else { music.pause(); musicOn = false; upd(); }
     function upd() { const b = $('#music-btn'); if (b) b.textContent = musicOn ? '🔊' : '🔈'; }
@@ -1510,7 +1545,7 @@ async function pageRecipient(shareId) {
     const doors = view.doors.filter((d) => d.unlocked && isOpened(d.day));
     const ctx = { mediaUrl, print: true, senderName: S.senderName, redeemed: view.activity.redeemed, media: [] };
     const host = h('div', { class: 'keepsake keepsake-host', style: { '--sheet-accent': accent } },
-      h('div', { class: 'k-tools' }, h('button', { class: 'btn', onclick: () => { ctx.media.forEach((m) => m.pause()); host.remove(); } }, 'Close'), h('button', { class: 'btn primary', style: { background: accent, 'border-color': accent, color: '#fff' }, onclick: () => window.print() }, '🖨️ Save as PDF / Print')),
+      h('div', { class: 'k-tools' }, h('button', { class: 'btn', onclick: () => { ctx.media.forEach((m) => m.pause()); host.remove(); } }, 'Close'), ART ? null : h('button', { class: 'btn primary', style: { background: accent, 'border-color': accent, color: '#fff' }, onclick: () => window.print() }, '🖨️ Save as PDF / Print')),
       h('div', { class: 'keepsake-in' },
         h('div', { class: 'k-cover' },
           h('div', { class: 'small', style: { 'letter-spacing': '.16em', 'text-transform': 'uppercase', color: '#8a7b71', 'font-weight': 700 } }, [S.recipientName && `For ${S.recipientName}`, S.senderName && `from ${S.senderName}`].filter(Boolean).join(' · ')),

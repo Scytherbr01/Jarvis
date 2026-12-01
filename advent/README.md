@@ -15,6 +15,26 @@ npm start            # or: node server.js
 `PORT` and `DATA_DIR` env vars are optional (defaults: `3000`, `./data`).
 Calendars are stored as JSON files and media as plain files under `DATA_DIR`.
 
+## Hosted version (claude.ai Artifact)
+
+`artifact/` runs the same app as a claude.ai Artifact. Calendars are kept
+in the artifact's database, and photos and video in its file storage.
+MP3/WAV/OGG audio is split into chunks and stored in the database. Share
+links look like `<artifact url>#c-<shareId>`.
+
+Things that work differently from the self-hosted version:
+- **Voice notes are uploaded, not recorded.** Artifacts can't use the
+  microphone, so record on your phone and upload the file.
+- **Spotify/YouTube links open in a new tab.** Artifacts can't embed other
+  sites.
+- **No print button.** The keepsake and gift card are for viewing on screen.
+- **Locked doors are hidden by the page only.** Anyone the artifact is
+  shared with can read the stored data, so locks aren't enforced the way
+  the server enforces them.
+- **Recipients need a claude.ai account and access to the artifact.**
+  Contributor access saves which doors they opened, their reactions and
+  redeemed gifts. Viewer access only lets them look.
+
 ## For the creator
 
 - **3-step setup**: their name and yours, then the dates, then a look.
