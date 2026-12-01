@@ -12,6 +12,8 @@ apps.
 - **`mobile/`** — **the recommended app** — an Android app (Capacitor)
   buildable entirely from the command line or via GitHub Actions, no Mac
   needed. See `mobile/README.md`.
+- **`advent/`** — Advent Studio, a self-contained digital advent calendar
+  builder (zero-dependency Node app). See `advent/README.md`.
 - **`ios/`** — the original SwiftUI app. Fully built and functional, but
   needs a Mac with Xcode to actually compile and run — kept in the repo
   for whenever that's available. See `ios/README.md`.
