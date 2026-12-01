@@ -1,0 +1,12 @@
+{
+  "name": "advent-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Build a personal digital advent calendar with messages, photos, voice notes, videos, songs and gift vouchers behind date-locked doors.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED"
+}
